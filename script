@@ -1,0 +1,196 @@
+% This script processes a set of image frames, extracts the region containing
+% the timecode, and matches each digit against pre-defined digit templates.
+% Note: Steps 7 & 8 are unique to the specific video being processed and may need to be
+tweaked for optimal results.
+% Note: For consistency, templates and frames must be treated with the same image
+processing parameters.
+
+%% **Step 1: Set Paths for Frames and Digit Templates**
+% Define the folder paths for the frames and for the digit templates.
+% - framesFolder: Directory where the frame images (in .tiff format) are stored.
+% - templateFolder: Directory where the digit templates (for digits 0-9) are stored.
+framesFolder = '/Users/benjaminledru/Desktop/Frames/';
+templateFolder = '/Users/benjaminledru/Desktop/Template/';
+
+%% **Step 2: Set User Parameters**
+% numFramesToProcess determines how many frames within the folder the script will process.
+% Adjust this number as needed.
+numFramesToProcess = 50;
+
+%% **Step 3: Load Available Frames**
+% The script searches for .tiff files in the specified framesFolder.
+% If no files are found, an error is thrown.
+% numToProcess is set to the lesser of numFramesToProcess and the actual number
+% of available frames, ensuring the script does not try to process more frames than exist.
+frameFiles = dir(fullfile(framesFolder, '*.tiff'));
+numAvailable = numel(frameFiles);
+if numAvailable < 1
+error('No .tiff files found in %s', framesFolder);
+end
+numToProcess = min(numFramesToProcess, numAvailable);
+
+%% **Step 4: Load Digit Templates (0-9)**
+% For each digit (0 through 9), the script loads one or more template images.
+% These templates are used for correlation matching later in the script.
+% The templates are stored in a cell array where each cell contains all templates for a digit.
+templates = cell(10, 1);
+for digit = 0:9
+templateFiles = dir(fullfile(templateFolder, sprintf('digit%d.tiff', digit)));
+if isempty(templateFiles)
+error('No template found for digit %d.', digit);
+end
+digitTemplates = cell(1, numel(templateFiles));
+for j = 1:numel(templateFiles)
+tImg = imread(fullfile(templateFolder, templateFiles(j).name));
+digitTemplates{j} = tImg;
+end
+templates{digit + 1} = digitTemplates;
+end
+
+%% **Step 5: Initialize Flag Counter for Manual Review**
+% flaggedFrameCount tracks how many frames need manual review due to several close
+matches.
+% outputData is a cell array initialized to store the results for each processed frame.
+% The header row defines the names of each column for the output data.
+outputData = cell(numToProcess + 1, 12);
+outputData(1, :) = {'Frame', 'Timecode', 'AvgConf', 'Digit1Conf', 'Digit2Conf', ...
+'Digit3Conf', 'Digit4Conf', 'Digit5Conf', 'Digit6Conf', ...
+'Digit7Conf', 'Manual Check', 'Problematic Digit'};
+
+%% **Step 6: Process Each Frame**
+% Loop over each frame to extract the timecode.
+for idx = 1:numToProcess
+
+% **Step 6.1: Identify the Current Frame**
+% Select the specific frame file to process based on the current index.
+specificFrame = frameFiles(idx).name;
+framePath = fullfile(framesFolder, specificFrame);
+fprintf('\n=== Processing Frame %d / %d: %s ===\n', idx, numToProcess, specificFrame);
+
+% **Step 6.2: Read the Frame**
+% Load the image from disk into the workspace.
+frame = imread(framePath);
+
+%% **Step 7: Define Region of Interest (ROI)**
+% The ROI is the portion of the frame where the timecode is expected.
+% In this example, the ROI is defined relative to the frame size.
+% To adjust for a different frame layout, update:
+% - xStart, yStart: The top-left coordinate of the ROI.
+% - roiWidth, roiHeight: The width and height of the ROI.
+xStart = size(frame, 2) - 240;
+yStart = 0;
+roiWidth = 180;
+roiHeight= 60;
+roi = imcrop(frame, [xStart, yStart, roiWidth, roiHeight]);
+
+%% **Step 8: Apply Image Processing for Digit Extraction**
+% Convert ROI to grayscale, apply a Gaussian filter for noise reduction,
+% then binarize and invert the image. Erosion is applied to separate the digits.
+grayROI = rgb2gray(roi);
+grayROI = imgaussfilt(grayROI, 1);
+binaryROI = imcomplement(imbinarize(grayROI));
+binaryROI = imerode(binaryROI, strel('line', 3, 90));
+
+% **Step 9: Identify Bounding Boxes for Each Digit**
+% Identify regions (large pixel groups) in the binary image that may represent individual
+digits.
+% regionprops returns the bounding boxes and areas for these regions.
+tempMask = ~binaryROI;
+statsTemp = regionprops(tempMask, 'BoundingBox', 'Area');
+if isempty(statsTemp)
+fprintf('No digits detected in %s.\n', specificFrame);
+continue;
+end
+
+%% **Step 10: Match Each Digit Against Templates**
+% For each detected digit region (up to 7), crop and resize it to match the template size.
+% Then, for each digit template (0-9), compute the correlation score.
+% The digit with the highest correlation score is considered the best match.
+detectedTimecode = '';
+frameFlagged = false;
+digitConfidences = NaN(1, 7); % Ensure it has 7 elements even if some are missing
+problematicDigit = 'None';
+for digitPos = 1:min(7, numel(statsTemp)) % Ensure we don't exceed available elements
+bb = statsTemp(digitPos).BoundingBox;
+digitImage = imcrop(binaryROI, bb);
+referenceTemplate = templates{1}{1};
+resizedDigit = imresize(digitImage, size(referenceTemplate));
+bestMatch = -Inf;
+bestDigit = -1;
+secondMatch = -Inf;
+secondDigit = -1;
+for d = 0:9
+for j = 1:numel(templates{d + 1})
+matchScore = corr2(resizedDigit, templates{d + 1}{j});
+if matchScore > bestMatch
+secondMatch = bestMatch;
+secondDigit = bestDigit;
+bestMatch = matchScore;
+bestDigit = d;
+elseif matchScore > secondMatch
+secondMatch = matchScore;
+secondDigit = d;
+end
+end
+end
+% Record the confidence (correlation score) of the best matching digit.
+digitConfidences(digitPos) = bestMatch;
+
+% **Step 11: Flag Frame for Manual Review If Needed**
+% If the difference between the best and second-best match scores is too small,
+% flag the frame for manual review. The threshold is currently set at 0.03, or 3%.
+diffMatch = bestMatch - secondMatch;
+if diffMatch < 0.03 * bestMatch
+fprintf(['Frame %s, digit %d: ***Manual Check Required***\n'], ...
+specificFrame, digitPos);
+frameFlagged = true;
+problematicDigit = sprintf('Digit%d', digitPos);
+end
+% Append the best matched digit to the detected timecode string.
+detectedTimecode = [detectedTimecode num2str(bestDigit)];
+end
+fprintf('Detected 7-digit timecode for %s: %s\n', specificFrame, detectedTimecode);
+% Update the count of frames that need manual checking.
+if frameFlagged
+flaggedFrameCount = flaggedFrameCount + 1;
+end
+if frameFlagged
+manualCheckStatus = 'YES';
+else
+manualCheckStatus = 'NO';
+end
+% **Fix: Ensure outputData always has exactly 12 columns**
+% If fewer than 7 digits are detected, fill in the missing digits with 'X'
+% and pad the confidence values with NaNs.
+if numel(detectedTimecode) < 7
+detectedTimecode = [detectedTimecode repmat('X', 1, 7 - numel(detectedTimecode))]; %
+Fill missing digits
+end
+if numel(digitConfidences) < 7
+digitConfidences = [digitConfidences, NaN(1, 7 - numel(digitConfidences))]; % Pad with
+NaNs
+end
+% Store the processed data for the current frame into the output cell array.
+outputData(idx + 1, :) = {specificFrame, detectedTimecode, ...
+mean(digitConfidences, 'omitnan'), digitConfidences(1), digitConfidences(2),
+...
+digitConfidences(3), digitConfidences(4), digitConfidences(5), ...
+digitConfidences(6), digitConfidences(7), ...
+manualCheckStatus, problematicDigit};
+end
+%% **Step 12: Display Summary of Flagged Frames**
+% After processing all frames, print a summary showing how many frames were processed
+% and how many required manual review.
+fprintf('\n=== Summary ===\n');
+fprintf('Total frames processed: %d\n', numToProcess);
+fprintf('Total frames flagged for manual check: %d\n', flaggedFrameCount);
+
+%% **Step 13: Export Data to CSV (Now Saves to Desktop)**
+% Convert the output data into a table and save it as a CSV file on the desktop.
+% tableHeaders ensures that the variable names are character vectors.
+outputFileName = fullfile('~/Desktop/', 'Timecode_Detection_Outputs.csv');
+% Fix: Ensure Variable Names Are Character Vectors
+tableHeaders = cellfun(@char, outputData(1, :), 'UniformOutput', false);
+outputTable = cell2table(outputData(2:end, :), 'VariableNames', tableHeaders);
+writetable(outputTable, outputFileName);
+fprintf('Results exported to: %s\n', outputFileName);
